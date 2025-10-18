@@ -1,0 +1,15 @@
+# 目标参数（空，因为使用ROS参数服务器）
+---
+# 结果参数
+bool success                # 是否成功
+string message              # 结果消息
+float32 vel_x              # 计算得到的x方向速度
+float32 vel_y              # 计算得到的y方向速度
+float32 vel_yaw            # 计算得到的偏航角速度
+float32 rpy                # 计算得到的姿态角
+---
+# 反馈参数
+float32 current_yaw        # 当前偏航角
+float32 current_linear_x   # 当前x方向线速度
+float32 current_linear_y   # 当前y方向线速度
+string control_mode        # 当前控制模式

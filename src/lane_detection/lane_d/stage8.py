@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+import rclpy
+from rclpy.node import Node
+from rclpy.executors import SingleThreadedExecutor
+from lane_detection.lane_d.dog_nav2 import MultiGoalNavigator, NavigationState
+from lane_detection.lane_d.dog_motion import DogMotionControl
+from lane_d.green_arrow_detector_client import GreenArrowDetectorClient
+from msgs_lane.srv import Qrcode
+import math
+import time
+import subprocess
+import os
+import signal
+import asyncio
+from typing import List, Dict, Optional, Any
+
+class TaskManager(Node):
+    def __init__(self):
+        super().__init__('task_manager')
+        self.navigator = None
+        self.dogmotion = None
+        self.arrow = None
+        self._is_running = False
+        
+        try:
+            self.get_logger().info('正在初始化导航节点...')
+            self.navigator = MultiGoalNavigator()
+            if not self.navigator:
+                raise RuntimeError('导航节点初始化失败')
+            self.get_logger().info('导航节点初始化成功')
+            
+            self.get_logger().info('正在初始化运动控制节点...')
+            self.dogmotion = DogMotionControl()
+            if not self.dogmotion:
+                raise RuntimeError('运动控制节点初始化失败')
+            self.get_logger().info('运动控制节点初始化成功')
+            
+            self.get_logger().info('正在初始化箭头检测节点...')
+            self.arrow = GreenArrowDetectorClient()
+            if not self.arrow:
+                raise RuntimeError('箭头检测节点初始化失败')
+            self.get_logger().info('箭头检测节点初始化成功')
+            
+        except Exception as e:
+            self.get_logger().error(f'节点初始化失败: {str(e)}')
+            self.cleanup()
+            raise
+
+    def is_running(self) -> bool:
+        """检查任务是否正在运行"""
+        return self._is_running
+
+    def stop(self):
+        """停止当前任务"""
+        self._is_running = False
+        if self.navigator:
+            self.navigator.stop_navigation()
+        self.get_logger().info('任务已停止')
+
+    async def do_navigation(self, waypoints: List[Dict[str, float]], executor: SingleThreadedExecutor) -> bool:
+        """执行导航任务"""
+        if not self.navigator:
+            raise RuntimeError('导航节点未初始化')
+            
+        self.get_logger().info('开始导航任务...')
+        try:
+            self.navigator.set_waypoints(waypoints)
+            self.navigator.set_max_retries(3)
+            self.navigator.set_wait_time(2.0)
+            self.navigator.start_navigation()
+            
+            while self._is_running and not self.navigator.is_navigation_completed():
+                executor.spin_once(timeout_sec=0.1)
+                await asyncio.sleep(0.1)
+            
+            if not self._is_running:
+                self.get_logger().warning('导航任务被中断')
+                return False
+                
+            self.get_logger().info('导航任务完成')
+            return True
+            
+        except Exception as e:
+            self.get_logger().error(f'导航任务出错: {str(e)}')
+            return False
+
+    async def do_action(self, action_type: str, params: Optional[Dict[str, Any]] = None, executor: Optional[SingleThreadedExecutor] = None) -> bool:
+        """执行动作任务"""
+        if not self.dogmotion:
+            raise RuntimeError('运动控制节点未初始化')
+            
+        self.get_logger().info(f'开始执行{action_type}动作...')
+        try:
+            if action_type == 'stand_up':
+                self.dogmotion.stand_up()
+                await asyncio.sleep(2.3)  # 等待站立动作完成
+            elif action_type == 'move_backward':
+                distance = params.get('distance', 25) if params else 25
+                duration = params.get('duration', 28) if params else 28
+                self.dogmotion.move_backward(distance)
+                await asyncio.sleep(duration)
+            elif action_type == 'move_forward':
+                distance = params.get('distance', 1.8) if params else 1.8
+                self.dogmotion.move_forward(distance)
+                await asyncio.sleep(2.0)
+            elif action_type == 'turn_right':
+                angle = params.get('angle', math.pi/2) if params else math.pi/2
+                self.dogmotion.turn_right(angle)
+                await asyncio.sleep(2.0)
+            elif action_type == 'turn_left':
+                angle = params.get('angle', math.pi/2) if params else math.pi/2
+                self.dogmotion.turn_left(angle)
+                await asyncio.sleep(2.0)
+            elif action_type == 'move_right':
+                distance = params.get('distance', 0.6) if params else 0.6
+                speed = params.get('speed', 0.3) if params else 0.3
+                self.dogmotion.move_right(distance, speed)
+                await asyncio.sleep(0.6)
+            elif action_type == 'move_left':
+                distance = params.get('distance', 0.6) if params else 0.6
+                speed = params.get('speed', 0.3) if params else 0.3
+                self.dogmotion.move_left(distance, speed)
+                await asyncio.sleep(0.6)
+            elif action_type == 'jump_forward':
+                self.dogmotion.jump_forward()
+                await asyncio.sleep(2.0)
+            elif action_type == 'jump_backward':
+                self.dogmotion.jump_backward()
+                await asyncio.sleep(2.0)
+            elif action_type == 'jump_left':
+                self.dogmotion.jump_left()
+                await asyncio.sleep(2.0)
+            elif action_type == 'jump_right':
+                self.dogmotion.jump_right()
+                await asyncio.sleep(2.0)
+            elif action_type == 'stop':
+                self.dogmotion.stop()
+                await asyncio.sleep(0.5)
+            else:
+                raise ValueError(f'未知的动作类型: {action_type}')
+                
+            self.get_logger().info('动作任务完成')
+            return True
+            
+        except Exception as e:
+            self.get_logger().error(f'动作任务出错: {str(e)}')
+            return False
+
+    async def do_detection(self, executor: SingleThreadedExecutor) -> List[Dict[str, float]]:
+        """执行检测任务"""
+        if not self.arrow:
+            raise RuntimeError('箭头检测节点未初始化')
+            
+        self.get_logger().info('开始检测任务...')
+        try:
+            max_wait_time = 10.0
+            start_time = time.time()
+            arrowpoints = None
+            
+            while self._is_running and time.time() - start_time < max_wait_time:
+                arrowpoints = self.arrow.waypoints
+                if arrowpoints:
+                    break
+                self.get_logger().info('等待箭头检测结果...')
+                executor.spin_once(timeout_sec=0.1)
+                await asyncio.sleep(0.5)
+            
+            if not self._is_running:
+                self.get_logger().warning('检测任务被中断')
+                return []
+            
+            if not arrowpoints:
+                self.get_logger().info('未检测到箭头，使用默认路径点')
+                arrowpoints = [{
+                    'x': -5.42,
+                    'y': 1.99,
+                    'yaw': 1.5727 - 0.582*math.pi
+                }]
+            
+            self.get_logger().info('检测任务完成')
+            return arrowpoints
+            
+        except Exception as e:
+            self.get_logger().error(f'检测任务出错: {str(e)}')
+            return []
+
+    async def run_sequence(self, executor: SingleThreadedExecutor) -> bool:
+        """执行任务序列"""
+        if not all([self.navigator, self.dogmotion, self.arrow]):
+            raise RuntimeError('部分节点未初始化，无法执行任务序列')
+            
+        self._is_running = True
+        success = True
+
+        
+        try:
+
+           
+
+            waypoints_back = [
+                {'x': -4.89, 'y': 0.51, 'yaw': 1.5727 + 1.4*math.pi},
+                {'x': -3.05, 'y': 1.95, 'yaw': 1.5727 + 1.41*math.pi},
+                {'x': -2.315, 'y': 1.01, 'yaw': 1.52+0.95*math.pi},
+                {'x': -2.1, 'y': -0.435, 'yaw': 1.5727 + 1.41*math.pi},
+                {'x': -1.15, 'y': 0.07, 'yaw': 1.5727 + 1.9*math.pi},
+                {'x': -1.44, 'y': 0.78, 'yaw': 1.5727 + 2.21*math.pi},
+                {'x': -1.69, 'y': 1.38, 'yaw': 1.5727 + 1.96*math.pi},
+                {'x': -0.97, 'y': 2.05, 'yaw': 1.5727 + 1.41*math.pi},
+
+                {'x': -0.57, 'y': 1.86, 'yaw': 1.5727 + 1.3*math.pi},
+            ]
+            if not await self.do_navigation(waypoints_back, executor):
+                return False
+
+            
+
+            return True
+
+        except Exception as e:
+            self.get_logger().error(f'任务执行出错: {str(e)}')
+            return False
+        finally:
+            self._is_running = False
+            self.cleanup()
+
+    def cleanup(self):
+        """清理资源"""
+        try:
+            if self.navigator:
+                self.navigator.destroy_node()
+            if self.dogmotion:
+                self.dogmotion.destroy_node()
+            if self.arrow:
+                self.arrow.destroy_node()
+        except Exception as e:
+            self.get_logger().error(f'清理资源时出错: {str(e)}')
+
+def main():
+    rclpy.init()
+    executor = None
+    task_node = None
+    
+    try:
+        executor = SingleThreadedExecutor()
+        
+        task_node = TaskManager()
+        
+        executor.add_node(task_node.navigator)
+        executor.add_node(task_node.dogmotion)
+        executor.add_node(task_node.arrow)
+        
+        loop = asyncio.get_event_loop()
+        success = loop.run_until_complete(task_node.run_sequence(executor))
+        
+        if success:
+            print("所有任务执行完成")
+        else:
+            print("任务执行失败")
+            
+    except KeyboardInterrupt:
+        print("任务被用户中断")
+        if task_node:
+            task_node.stop()
+    except Exception as e:
+        print(f"发生错误: {str(e)}")
+    finally:
+        if executor:
+            executor.shutdown()
+        rclpy.shutdown()
+        if 'loop' in locals():
+            loop.close()
+
+if __name__ == '__main__':
+    main()
